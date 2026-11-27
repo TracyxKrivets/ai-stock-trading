@@ -1,0 +1,86 @@
+version: "3.9"
+
+# Production compose file.
+# Usage:
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# Required .env variables (copy .env.example → .env and fill in):
+#   POSTGRES_USER, POSTGRES_PASSWORD, POSTGRES_DB
+#   APP_SECRET_KEY (generate with: openssl rand -hex 32)
+#   CORS_ORIGINS (e.g. http://your-vps-ip,https://yourdomain.com)
+#   NEXT_PUBLIC_API_URL (e.g. /api  — relative for same-domain nginx setup)
+
+services:
+  # ── PostgreSQL ──────────────────────────────────────────────────────────────
+  db:
+    image: postgres:16-alpine
+    container_name: trading_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER:     ${POSTGRES_USER:-trading_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-trading_pass}
+      POSTGRES_DB:       ${POSTGRES_DB:-trading_db}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:     ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-trading_user}"]
+      interval: 10s
+      timeout:  5s
+      retries:  5
+    # db port NOT exposed externally — only reachable within Docker network
+
+  # ── FastAPI backend ─────────────────────────────────────────────────────────
+  api:
+    build:
+      context:    .
+      dockerfile: Dockerfile
+    image: trading-api:latest
+    container_name: trading_api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-trading_user}:${POSTGRES_PASSWORD:-trading_pass}@db:5432/${POSTGRES_DB:-trading_db}
+      APP_ENV:      production
+    # api port NOT exposed externally — nginx is the only entry point
+
+  # ── Next.js frontend ────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context:    ./dashboard
+      dockerfile: Dockerfile
+      args:
+        # /api is relative to the same domain — nginx strips the prefix
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-/api}
+    image: trading-frontend:latest
+    container_name: trading_frontend
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+    # frontend port NOT exposed externally — nginx handles routing
+
+  # ── Nginx reverse proxy ─────────────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    container_name: trading_nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - nginx_ssl:/etc/nginx/ssl
+    depends_on:
+      - api
+      - frontend
+    healthcheck:
+      test:     ["CMD", "wget", "-qO-", "http://localhost/"]
+      interval: 30s
+      timeout:  10s
+      retries:  3
+
+volumes:
+  postgres_data:
+  nginx_ssl:
